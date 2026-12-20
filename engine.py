@@ -1,4 +1,4 @@
-"""Rules, data access, live lookups and the 15 preset questions (no AI needed).
+"""Rules, data access, live lookups and the preset questions (no AI needed).
 
 Every number shown to a user comes from morpho.db / history.db or a live Morpho call made here.
 The rules are the ones locked in the design doc (Q7).
@@ -133,7 +133,7 @@ def add_labels(df):
 def options():
     """Values for the preset dropdowns."""
     m = q("SELECT loan_symbol, collateral_symbol, chain, supply_usd FROM markets WHERE supply_usd >= ?", (MIN_RANK_USD,))
-    v = q("SELECT name, chain, vault_address, asset_symbol, deposits_usd FROM vaults WHERE deposits_usd >= ? "
+    v = q("SELECT name, chain, vault_address, asset_symbol, curator_name, deposits_usd FROM vaults WHERE deposits_usd >= ? "
           "ORDER BY deposits_usd DESC", (MIN_RANK_USD,))
     by_size = lambda col: list(m.groupby(col).supply_usd.sum().sort_values(ascending=False).index)
     return {
@@ -143,6 +143,8 @@ def options():
         "vault_asset": list(v.groupby("asset_symbol").deposits_usd.sum().sort_values(ascending=False).index),
         "vaults": [f"{n} · {c}" for n, c in zip(v.name, v.chain)],
         "vault_keys": list(zip(v.chain, v.vault_address)),
+        "curator": list(v.assign(curator_name=v.curator_name.fillna("").replace("", "Unknown"))
+                        .groupby("curator_name").deposits_usd.sum().sort_values(ascending=False).index),
     }
 
 
@@ -259,7 +261,7 @@ MARKET_COLS = {"market": "Market", "lltv_pct": "LLTV %", "supply_apy_7d": "7d AP
 def show(df, cols):
     out = df[list(cols)].rename(columns=cols).reset_index(drop=True)
     for c in out.columns:
-        if c in ("Supply", "Borrow", "Withdrawable", "Deposits", "Available", "Amount", "Cap", "Supplied", "Borrowed"):
+        if c in ("Supply", "Borrow", "Withdrawable", "Deposits", "Available", "Amount", "Cap", "Supplied", "Borrowed", "Idle"):
             out[c] = out[c].map(usd)
         elif out[c].dtype.kind == "f":
             out[c] = out[c].round(2)
@@ -561,6 +563,440 @@ def vault_lends(chain, address):
                            "utilization_pct": "Util %", "supply_apy_7d": "7d APY %"}), {})
 
 
+# ---------------------------------------------------------------- more presets (saved data only, no live calls)
+TREND_MIN_USD = 1_000_000       # "rising or falling", priciest borrow, hardest exits, concentration: $1M+ only
+CATEGORY_NAMES = {"BTC": "BTC", "ETH": "ETH", "stablecoin": "stablecoin", "other": "other"}
+
+
+def _num(x, d=2):
+    """A plain number without trailing zeros (86, 91.5), or '–'."""
+    return "–" if x is None or pd.isna(x) else f"{round(float(x), d):g}"
+
+
+def _wavg(values, weights):
+    """Size-weighted average, skipping missing values. Callers pass only $100k+ markets/vaults."""
+    ok = values.notna() & weights.notna() & (weights > 0)
+    w = weights[ok].sum()
+    return (values[ok] * weights[ok]).sum() / w if w else None
+
+
+def _lending(df):
+    """Markets that count for lending questions: IDLE collateral markets left out, as in best_rate."""
+    return df[df.collateral_symbol != "IDLE"]
+
+
+def _one_market(chain_id, market_id):
+    df = add_labels(q("SELECT * FROM markets WHERE chain_id=? AND market_id=?", (int(chain_id), market_id)))
+    return None if df.empty else df.iloc[0]
+
+
+def _curator(df):
+    return df.curator_name.fillna("").replace("", "Unknown")
+
+
+def _trend_text(n_up, n_down, n, what):
+    flat = n - n_up - n_down
+    return (f"Across **{n}** {what}, **{n_up}** {'has' if n_up == 1 else 'have'} a higher 7-day rate than 30-day rate and "
+            f"**{n_down}** a lower one" + (f" ({flat} unchanged)." if flat else "."))
+
+
+# market presets ------------------------------------------------
+def market_snapshot(chain_id, market_id):
+    r = _one_market(chain_id, market_id)
+    if r is None:
+        return cant("That market isn't in the data.")
+    text = (f"{r.market} has **{usd(r.supply_usd)}** supplied and {usd(r.borrow_usd)} borrowed, so utilization is "
+            f"{pct(r.utilization_pct, 1)} ({r.util_status.lower()}). Exit is **{r.exit.lower()}**: {usd(r.withdrawable_usd)} "
+            f"can be withdrawn now. Lenders earn {pct(r.supply_apy_7d)} over 7 days and borrowers pay {pct(r.borrow_apy_7d)}.")
+    windows = ["6h", "24h", "7d", "30d", "90d"]
+    table = pd.DataFrame({"Window": windows,
+                          "Supply APY %": [r[f"supply_apy_{w}"] for w in windows],
+                          "Borrow APY %": [r[f"borrow_apy_{w}"] for w in windows]}).round(2)
+    notes = [f"LLTV {_num(r.lltv_pct)}%. Created {r.created_date}. Rates leave out rewards."]
+    if r.spike:
+        notes.insert(0, "The 6h rate is over 2× the 7d rate, a sign that cash just got tight.")
+    return Answer(f"{r.market} · LLTV {_num(r.lltv_pct)}%", text, table,
+                  bars(windows, table["Supply APY %"], "pct", "Supply APY by window"), notes)
+
+
+def rate_trend(token):
+    df = _lending(markets(TREND_MIN_USD))
+    df = df[_match(df.loan_symbol, token) & df.supply_apy_7d.notna() & df.supply_apy_30d.notna()]
+    if df.empty:
+        return cant(f"No {token} market with $1M+ supplied has both a 7-day and a 30-day rate.")
+    df = df.assign(change=df.supply_apy_7d - df.supply_apy_30d)
+    up, down = int((df.change > 0).sum()), int((df.change < 0).sum())
+    text = _trend_text(up, down, len(df), f"{token} {plural(len(df), 'market')} with $1M+ supplied")
+    w7, w30 = _wavg(df.supply_apy_7d, df.supply_usd), _wavg(df.supply_apy_30d, df.supply_usd)
+    text += f" Weighted by size, the rate is {pct(w7)} over 7 days against {pct(w30)} over 30 days."
+    df = df.reindex(df.change.abs().sort_values(ascending=False).index).head(10)
+    t = df.iloc[0]
+    text += f" The biggest move is {t.market}: {pct(t.supply_apy_30d)} → **{pct(t.supply_apy_7d)}**."
+    return Answer(f"{token} rates rising or falling", text,
+                  show(df, {"market": "Market", "supply_apy_30d": "30d APY %", "supply_apy_7d": "7d APY %",
+                            "change": "Change (pts)", "supply_usd": "Supply"}),
+                  bars(df.market, df.change, "num", "7d minus 30d APY (pts)"),
+                  ["Change = 7-day APY minus 30-day APY, in percentage points. Markets under $1M supplied are left out."])
+
+
+def easiest_exits(token):
+    df = _lending(markets())
+    df = df[_match(df.loan_symbol, token)]
+    if df.empty:
+        return cant(f"No {token} market with $100k+ supplied.")
+    df = df.sort_values(["withdrawable_usd", "supply_usd"], ascending=[False, False]).head(10)
+    t = df.iloc[0]
+    text = (f"The easiest {token} market to exit is {t.market}: **{usd(t.withdrawable_usd)}** can be withdrawn now, "
+            f"{pct(t.withdrawable_pct, 1)} of its {usd(t.supply_usd)} supplied. It pays {pct(t.supply_apy_7d)} over 7 days.")
+    return Answer(f"Easiest {token} exits", text,
+                  show(df, {k: MARKET_COLS[k] for k in ("market", "withdrawable_usd", "withdrawable_pct", "supply_usd",
+                                                        "supply_apy_7d", "exit")}),
+                  bars(df.market, df.withdrawable_usd, "usd", "Withdrawable now"),
+                  ["Withdrawable = cash not lent out, which any lender can take right now."])
+
+
+def by_collateral_type(token):
+    df = _lending(markets())
+    df = df[_match(df.loan_symbol, token)]
+    if df.empty:
+        return cant(f"No {token} market with $100k+ supplied.")
+    df = df.assign(cat=df.collateral_category.fillna("other").map(lambda c: CATEGORY_NAMES.get(c, "other")))
+    total = df.supply_usd.sum()
+    g = pd.DataFrame([{"type": cat, "supply": d.supply_usd.sum(), "markets": len(d),
+                       "apy": _wavg(d.supply_apy_7d, d.supply_usd)} for cat, d in df.groupby("cat")])
+    g = g.assign(share=g.supply / total * 100).sort_values("supply", ascending=False)
+    t = g.iloc[0]
+    text = (f"{token} lenders have {usd(total)} in {len(df)} {plural(len(df), 'market')}. The biggest share, "
+            f"**{pct(t.share, 0)}**, is against {t.type} collateral, at a weighted {pct(t.apy)} 7d APY.")
+    out = show(g, {"type": "Collateral type", "supply": "Supplied", "share": "Share %", "markets": "Markets", "apy": "7d APY %"})
+    return Answer(f"{token} lending by collateral", text, out, bars(g.type, g.supply, "usd", "Supplied"),
+                  ["APY is weighted by supply. Only markets with $100k+ supplied; IDLE markets are left out."])
+
+
+def max_borrow_power(collateral):
+    df = markets()
+    df = df[_match(df.collateral_symbol, collateral) & (df.withdrawable_usd >= MIN_RANK_USD)]
+    if df.empty:
+        return cant(f"No market takes {collateral} as collateral with $100k+ available to borrow.")
+    df = df.sort_values(["lltv_pct", "withdrawable_usd"], ascending=[False, False]).head(15)
+    t = df.iloc[0]
+    text = (f"The highest LLTV against {collateral} with $100k+ to borrow is **{_num(t.lltv_pct)}%** in {t.market}: "
+            f"{usd(t.withdrawable_usd)} available at {pct(t.borrow_apy_7d)} (7d borrow APY).")
+    return Answer(f"Max borrow power for {collateral}", text,
+                  show(df, {"market": "Market", "lltv_pct": "LLTV %", "withdrawable_usd": "Available",
+                            "borrow_apy_7d": "7d borrow APY %", "util_status": "Status"}),
+                  bars(df.market, df.lltv_pct, "pct", "LLTV"),
+                  ["LLTV is the liquidation line, not a target: reach it and your position gets liquidated. "
+                   "Borrow well below it.", "Available = cash in the market you could borrow right now."])
+
+
+def chain_markets(chain):
+    df = markets()
+    df = df[df.chain == chain].sort_values("supply_usd", ascending=False)
+    if df.empty:
+        return cant(f"No market on {chain} with $100k+ supplied.")
+    t, top = df.iloc[0], df.head(15)
+    text = (f"The largest market on {chain} is {t.market} with **{usd(t.supply_usd)}** supplied. {chain} has "
+            f"{len(df)} {plural(len(df), 'market')} with $100k+ supplied, {usd(df.supply_usd.sum())} in all.")
+    return Answer(f"Biggest markets on {chain}", text,
+                  show(top, {"market": "Market", "supply_usd": "Supply", "utilization_pct": "Util %",
+                             "supply_apy_7d": "7d APY %", "exit": "Exit"}),
+                  bars(top.market, top.supply_usd, "usd", "Supply"))
+
+
+def running_hot():
+    df = markets()
+    df = df[df.util_status == "Running hot"].sort_values("supply_usd", ascending=False)
+    if df.empty:
+        return Answer("Markets running hot", "No market with $100k+ supplied is running hot (92-99% utilization) right now.")
+    t, top = df.iloc[0], df.head(20)
+    text = (f"**{len(df)}** {plural(len(df), 'market')} with $100k+ supplied {'is' if len(df) == 1 else 'are'} running hot "
+            f"(utilization above 92% but under 99%). The largest is {t.market}, {usd(t.supply_usd)} supplied at "
+            f"{pct(t.utilization_pct, 1)} utilization.")
+    return Answer("Markets running hot", text,
+                  show(top, {"market": "Market", "utilization_pct": "Util %", "supply_apy_7d": "7d APY %",
+                             "supply_apy_6h": "6h APY %", "withdrawable_usd": "Withdrawable", "supply_usd": "Supply"}),
+                  bars(top.market, top.utilization_pct, "pct", "Utilization"),
+                  ["Above 92% the rate climbs fast to pull borrowers into repaying. Markets at 99%+ are in 'Full markets now'."])
+
+
+def priciest_borrow():
+    df = _lending(markets(TREND_MIN_USD))
+    df = df[df.borrow_apy_7d.notna()].sort_values(["borrow_apy_7d", "supply_usd"], ascending=[False, False]).head(15)
+    if df.empty:
+        return Answer("Most expensive to borrow", "No market with $1M+ supplied has a 7-day borrow rate.")
+    t = df.iloc[0]
+    text = (f"The most expensive place to borrow is {t.market} at **{pct(t.borrow_apy_7d)}** (7-day average), "
+            f"with utilization at {pct(t.utilization_pct, 1)}.")
+    return Answer("Most expensive to borrow", text,
+                  show(df, {"market": "Market", "borrow_apy_7d": "7d borrow APY %", "borrow_apy_6h": "6h borrow APY %",
+                            "utilization_pct": "Util %", "supply_usd": "Supply"}),
+                  bars(df.market, df.borrow_apy_7d, "pct", "7d borrow APY"),
+                  ["Markets with $1M+ supplied only, so tiny markets with extreme rates are left out."])
+
+
+def top_loan_tokens():
+    df = _lending(markets())
+    g = pd.DataFrame([{"token": tok, "supplied": d.supply_usd.sum(), "borrowed": d.borrow_usd.sum(), "markets": len(d),
+                       "apy": _wavg(d.supply_apy_7d, d.supply_usd)} for tok, d in df.groupby(df.loan_symbol.fillna("?"))])
+    g = g.assign(util=g.borrowed / g.supplied * 100).sort_values("supplied", ascending=False).head(15)
+    t = g.iloc[0]
+    text = (f"**{t.token}** is the most-lent token: {usd(t.supplied)} supplied across {t.markets} "
+            f"{plural(t.markets, 'market')}, {pct(t.util, 0)} of it borrowed, earning a weighted {pct(t.apy)} 7d APY.")
+    out = show(g, {"token": "Token", "supplied": "Supplied", "borrowed": "Borrowed", "util": "Util %", "markets": "Markets",
+                   "apy": "7d APY %"})
+    return Answer("Most-lent tokens", text, out, bars(g.token, g.supplied, "usd", "Supplied"),
+                  ["APY is weighted by supply. Only markets with $100k+ supplied; IDLE markets are left out."])
+
+
+def top_collateral():
+    df = _lending(markets())
+    g = pd.DataFrame([{"collateral": c, "borrowed": d.borrow_usd.sum(), "markets": len(d), "loans": d.loan_symbol.nunique()}
+                      for c, d in df.groupby(df.collateral_symbol.fillna("?"))])
+    total = g.borrowed.sum()
+    g = g.assign(share=g.borrowed / total * 100).sort_values("borrowed", ascending=False).head(15)
+    t = g.iloc[0]
+    text = (f"The most-used collateral is **{t.collateral}**: {usd(t.borrowed)} is borrowed against it across {t.markets} "
+            f"{plural(t.markets, 'market')}, {pct(t.share, 0)} of all borrowing in markets with $100k+ supplied.")
+    out = show(g, {"collateral": "Collateral", "borrowed": "Borrowed", "share": "Share %", "markets": "Markets",
+                   "loans": "Loan tokens"})
+    return Answer("Most-used collateral", text, out, bars(g.collateral, g.borrowed, "usd", "Borrowed against"))
+
+
+def market_vaults(chain_id, market_id):
+    r = _one_market(chain_id, market_id)
+    if r is None:
+        return cant("That market isn't in the data.")
+    a = q("""SELECT a.amount_usd, a.pct_of_vault, a.cap_usd, v.name, v.chain, v.curator_name, v.deposits_usd
+             FROM vault_allocations a JOIN vaults v ON v.chain_id=a.chain_id AND v.vault_address=a.vault_address
+             WHERE a.chain_id=? AND a.market_id=? AND a.amount_usd > 0 AND v.deposits_usd >= ?
+             ORDER BY a.amount_usd DESC""", (int(chain_id), market_id, MIN_RANK_USD))
+    if a.empty:
+        return Answer(f"Vaults lending to {r.market}", f"No V2 vault with $100k+ deposits lends into {r.market} right now.")
+    a = a.assign(vault=a.name + " · " + a.chain, curator=_curator(a), pct_of_vault=a.pct_of_vault.clip(upper=100),
+                 pct_of_market=a.amount_usd / r.supply_usd * 100 if r.supply_usd else None)
+    t, total = a.iloc[0], a.amount_usd.sum()
+    text = (f"**{len(a)}** V2 {plural(len(a), 'vault')} lend into {r.market}, {usd(total)} together"
+            + (f", {pct(total / r.supply_usd * 100, 0)} of its {usd(r.supply_usd)} supplied" if r.supply_usd else "")
+            + f". The largest is {t.vault} (curated by {t.curator}) with {usd(t.amount_usd)}.")
+    top = a.head(15)
+    return Answer(f"Vaults lending to {r.market}", text,
+                  show(top, {"vault": "Vault", "curator": "Curator", "amount_usd": "Amount", "pct_of_market": "% of market",
+                             "pct_of_vault": "% of vault", "cap_usd": "Cap"}),
+                  bars(top.vault, top.amount_usd, "usd", "Amount lent"),
+                  ["Only V2 vaults with $100k+ deposits."])
+
+
+# vault presets ------------------------------------------------
+def vault_snapshot(chain, address):
+    v = q("SELECT * FROM vaults WHERE chain=? AND vault_address=?", (chain, address))
+    if v.empty:
+        return cant("That vault isn't in the data.")
+    v = v.iloc[0]
+    cur = v.curator_name if isinstance(v.curator_name, str) and v.curator_name else "Unknown"
+    loss = "has had a loss before" if pd.notna(v.had_loss) and v.had_loss > 0 else "has no recorded loss"
+    text = (f"{v['name']} on {v.chain} (curated by {cur}) holds **{usd(v.deposits_usd)}**. {pct(v.withdrawable_pct, 0)} can be "
+            f"withdrawn now, the performance fee is {_num(v.performance_fee_pct)}%, and it {loss}. "
+            f"Its 7-day APY is **{pct(v.apy_7d)}**.")
+    windows = [("1d", "apy_1d"), ("7d", "apy_7d"), ("30d", "apy_30d"), ("90d", "apy_90d"), ("Since launch", "apy_since_launch")]
+    table = pd.DataFrame({"Window": [w for w, _ in windows], "APY %": [v[c] for _, c in windows]}).round(2)
+    tl = "–" if v.cap_timelock_days is None or pd.isna(v.cap_timelock_days) else f"{_num(v.cap_timelock_days)} days"
+    notes = ["APY is after fees, without rewards.",
+             f"Created {v.created_date}. Cap timelock: {tl}. Pending curator changes: {_num(v.pending_changes, 0)}."]
+    if v.management_fee_pct and v.management_fee_pct >= 0.01:
+        notes.insert(0, f"Also charges a {_num(v.management_fee_pct)}% management fee.")
+    return Answer(f"{v['name']} · {v.chain}", text, table, bars(table.Window, table["APY %"], "pct", "APY by window"), notes)
+
+
+def vault_losses():
+    df = vaults()
+    df = df[df.had_loss.fillna(0) > 0].sort_values("deposits_usd", ascending=False)
+    df = df.assign(curator_name=_curator(df))
+    if df.empty:
+        return Answer("Vaults with losses", "No V2 vault with $100k+ deposits shows a past loss.")
+    t = df.iloc[0]
+    text = (f"**{len(df)}** V2 {plural(len(df), 'vault')} with $100k+ deposits {'shows' if len(df) == 1 else 'show'} a past loss. "
+            f"The largest is {t.vault} (curated by {t.curator_name}) with {usd(t.deposits_usd)}.")
+    return Answer("Vaults with losses", text,
+                  show(df, {**VAULT_COLS, "apy_since_launch": "APY since launch %"}), {},
+                  ["A loss means depositors' share price fell at some point (for example bad debt passed on to them). "
+                   "It doesn't say how large it was or whether it was made back."])
+
+
+def pending_curator_changes():
+    df = vaults()
+    df = df[df.pending_changes.fillna(0) > 0].sort_values(["pending_changes", "deposits_usd"], ascending=[False, False])
+    if df.empty:
+        return Answer("Pending curator changes", "No V2 vault with $100k+ deposits has curator changes waiting right now.")
+    t, top = df.iloc[0], df.head(20)
+    tl = "" if pd.isna(t.cap_timelock_days) else f", timelock {_num(t.cap_timelock_days)} days"
+    text = (f"**{len(df)}** V2 {plural(len(df), 'vault')} with $100k+ deposits {'has' if len(df) == 1 else 'have'} curator "
+            f"changes waiting out a timelock. The most is {t.vault} with {_num(t.pending_changes, 0)} pending{tl}.")
+    return Answer("Pending curator changes", text,
+                  show(top.assign(curator_name=_curator(top)),
+                       {"vault": "Vault", "curator_name": "Curator", "pending_changes": "Pending",
+                        "cap_timelock_days": "Timelock days", "deposits_usd": "Deposits"}),
+                  bars(top.vault, top.pending_changes, "num", "Pending changes"),
+                  ["Pending changes (new markets, cap raises, fee changes...) take effect when their timelock ends, "
+                   "which gives depositors time to leave.", "Timelock days is the cap-increase timelock."])
+
+
+def lowest_fee_vaults(token):
+    df = vaults()
+    df = df[_match(df.asset_symbol, token)]
+    if df.empty:
+        return cant(f"No {token} V2 vault with $100k+ deposits.")
+    zero, n = int((df.performance_fee_pct.fillna(-1) == 0).sum()), len(df)
+    df = df.sort_values(["performance_fee_pct", "deposits_usd"], ascending=[True, False]).head(10)
+    t = df.iloc[0]
+    text = (f"The lowest performance fee among {token} vaults is **{_num(t.performance_fee_pct)}%** in {t.vault} "
+            f"({usd(t.deposits_usd)}, {pct(t.apy_7d)} 7d APY). {zero} of the {n} {token} {plural(n, 'vault')} charge no performance fee.")
+    return Answer(f"Lowest-fee {token} vaults", text,
+                  show(df.assign(curator_name=_curator(df)),
+                       {"vault": "Vault", "curator_name": "Curator", "performance_fee_pct": "Fee %",
+                        "management_fee_pct": "Mgmt fee %", "apy_7d": "7d APY %", "deposits_usd": "Deposits"}), {},
+                  ["Fee % is the performance fee, taken from interest earned. APY is already after fees."])
+
+
+def vault_rate_trend(token):
+    df = vaults()
+    df = df[_match(df.asset_symbol, token) & (df.deposits_usd >= TREND_MIN_USD) & df.apy_7d.notna() & df.apy_30d.notna()]
+    if df.empty:
+        return cant(f"No {token} V2 vault with $1M+ deposits has both a 7-day and a 30-day APY.")
+    df = df.assign(change=df.apy_7d - df.apy_30d)
+    up, down = int((df.change > 0).sum()), int((df.change < 0).sum())
+    text = _trend_text(up, down, len(df), f"{token} {plural(len(df), 'vault')} with $1M+ deposits")
+    text += (f" Weighted by size, vaults pay {pct(_wavg(df.apy_7d, df.deposits_usd))} over 7 days against "
+             f"{pct(_wavg(df.apy_30d, df.deposits_usd))} over 30 days.")
+    df = df.reindex(df.change.abs().sort_values(ascending=False).index).head(10)
+    t = df.iloc[0]
+    text += f" The biggest move is {t.vault}: {pct(t.apy_30d)} → **{pct(t.apy_7d)}**."
+    return Answer(f"{token} vault rates rising or falling", text,
+                  show(df, {"vault": "Vault", "apy_30d": "30d APY %", "apy_7d": "7d APY %", "change": "Change (pts)",
+                            "deposits_usd": "Deposits"}),
+                  bars(df.vault, df.change, "num", "7d minus 30d APY (pts)"),
+                  ["Change = 7-day APY minus 30-day APY, in percentage points. Vaults under $1M deposits are left out."])
+
+
+def curator_rankings():
+    df = vaults().assign(curator=lambda d: _curator(d))
+    g = pd.DataFrame([{"curator": c, "deposits": d.deposits_usd.sum(), "vaults": len(d),
+                       "apy": _wavg(d.apy_7d, d.deposits_usd), "losses": int((d.had_loss.fillna(0) > 0).sum())}
+                      for c, d in df.groupby("curator")]).sort_values("deposits", ascending=False)
+    top = g.head(15)
+    t = top.iloc[0]
+    with_loss = int((top.losses > 0).sum())
+    text = (f"**{t.curator}** manages the most in V2 vaults: {usd(t.deposits)} across {t.vaults} {plural(t.vaults, 'vault')} "
+            f"at a weighted {pct(t.apy)} 7d APY. {with_loss} of the top {len(top)} curators have at least one vault with a past loss.")
+    return Answer("Curator rankings", text,
+                  show(top, {"curator": "Curator", "deposits": "Deposits", "vaults": "Vaults", "apy": "7d APY %",
+                             "losses": "Vaults with a loss"}),
+                  bars(top.curator, top.deposits, "usd", "Deposits"),
+                  ["Only V2 vaults with $100k+ deposits. APY is weighted by deposits, after fees."])
+
+
+def curator_vaults(curator):
+    df = vaults().assign(curator=lambda d: _curator(d))
+    df = df[_match(df.curator, curator)].sort_values("deposits_usd", ascending=False)
+    if df.empty:
+        return cant(f"No V2 vault with $100k+ deposits is curated by {curator}.")
+    name, t, top = df.curator.iloc[0], df.iloc[0], df.head(15)
+    text = (f"{name} curates **{len(df)}** V2 {plural(len(df), 'vault')} with $100k+ deposits, {usd(df.deposits_usd.sum())} in all. "
+            f"The largest is {t.vault} with {usd(t.deposits_usd)} at {pct(t.apy_7d)} 7d APY.")
+    notes = ["APY is after fees, without rewards."]
+    if df.had_loss.fillna(0).any():
+        notes.insert(0, f"{int((df.had_loss.fillna(0) > 0).sum())} of these vaults show a past loss.")
+    return Answer(f"{name} vaults", text, show(top, VAULT_COLS), bars(top.vault, top.deposits_usd, "usd", "Deposits"), notes)
+
+
+def new_vaults(days=30):
+    df = vaults()
+    df = df[df.created_date >= (pd.Timestamp.utcnow() - pd.Timedelta(days=days)).strftime("%Y-%m-%d")]
+    df = df.sort_values("deposits_usd", ascending=False).head(15)
+    if df.empty:
+        return Answer("New vaults this month", f"No V2 vault created in the last {days} days has reached $100k deposits.")
+    t = df.iloc[0]
+    text = (f"**{len(df)}** V2 {plural(len(df), 'vault')} created in the last {days} days already {'has' if len(df) == 1 else 'have'} "
+            f"$100k+ deposits. The largest is {t.vault} with {usd(t.deposits_usd)}.")
+    return Answer("New vaults this month", text,
+                  show(df.assign(curator_name=_curator(df)),
+                       {"vault": "Vault", "curator_name": "Curator", "created_date": "Created", "deposits_usd": "Deposits",
+                        "apy_7d": "7d APY %"}), {})
+
+
+def vaults_by_chain():
+    df = vaults()
+    g = pd.DataFrame([{"chain": c, "deposits": d.deposits_usd.sum(), "vaults": len(d), "apy": _wavg(d.apy_7d, d.deposits_usd)}
+                      for c, d in df.groupby("chain")]).sort_values("deposits", ascending=False)
+    total, t = g.deposits.sum(), g.iloc[0]
+    text = (f"**{t.chain}** has the most in V2 vaults: {usd(t.deposits)} across {t.vaults} {plural(t.vaults, 'vault')}, "
+            f"{pct(t.deposits / total * 100, 0)} of the {usd(total)} across {len(g)} {plural(len(g), 'chain')}.")
+    return Answer("Vaults by chain", text,
+                  show(g, {"chain": "Chain", "deposits": "Deposits", "vaults": "Vaults", "apy": "7d APY %"}),
+                  bars(g.chain, g.deposits, "usd", "Deposits"),
+                  ["Only V2 vaults with $100k+ deposits. APY is weighted by deposits, after fees."])
+
+
+def idle_vaults():
+    df = vaults()
+    df = df.assign(idle_pct=(df.idle_usd / df.deposits_usd * 100).clip(upper=100).round(2))   # rounded so 99.99999% ties 100%
+    df = df[df.idle_pct >= 1].sort_values(["idle_pct", "deposits_usd"], ascending=[False, False])
+    if df.empty:
+        return Answer("Vaults holding idle cash", "No V2 vault with $100k+ deposits keeps 1% or more of it idle.")
+    t, top = df.iloc[0], df.head(15)
+    text = (f"**{len(df)}** V2 {plural(len(df), 'vault')} with $100k+ deposits {'keeps' if len(df) == 1 else 'keep'} 1% or more "
+            f"as idle cash, {usd(df.idle_usd.sum())} in all. {t.vault} keeps **{pct(t.idle_pct, 0)}** of its "
+            f"{usd(t.deposits_usd)} idle.")
+    return Answer("Vaults holding idle cash", text,
+                  show(top, {"vault": "Vault", "idle_usd": "Idle", "idle_pct": "Idle %", "deposits_usd": "Deposits",
+                             "apy_7d": "7d APY %"}),
+                  bars(top.vault, top.idle_pct, "pct", "Idle share"),
+                  ["Idle cash earns nothing but can be withdrawn at once. A mostly idle vault may be new or winding down."])
+
+
+def hardest_vault_exits():
+    df = vaults()
+    df = df[(df.deposits_usd >= TREND_MIN_USD) & df.withdrawable_pct.notna()]
+    if df.empty:
+        return Answer("Hardest vaults to exit", "No V2 vault with $1M+ deposits.")
+    under = int((df.withdrawable_pct < 10).sum())
+    df = df.sort_values(["withdrawable_pct", "deposits_usd"], ascending=[True, False]).head(15)
+    t = df.iloc[0]
+    text = (f"The hardest V2 vault to exit is {t.vault}: only **{pct(t.withdrawable_pct, 1)}** of its {usd(t.deposits_usd)} "
+            f"can be withdrawn now. {under} {plural(under, 'vault')} with $1M+ deposits {'has' if under == 1 else 'have'} "
+            f"under 10% withdrawable.")
+    return Answer("Hardest vaults to exit", text,
+                  show(df.assign(curator_name=_curator(df)),
+                       {"vault": "Vault", "curator_name": "Curator", "withdrawable_pct": "Withdrawable %",
+                        "withdrawable_usd": "Withdrawable", "deposits_usd": "Deposits"}),
+                  bars(df.vault, df.withdrawable_pct, "pct", "Withdrawable now"),
+                  ["Withdrawable = idle cash plus what the vault could pull from its markets right now."])
+
+
+def concentrated_vaults():
+    a = q("""SELECT v.name, v.chain, v.curator_name, v.deposits_usd, a.pct_of_vault, a.amount_usd,
+                    m.collateral_symbol, m.loan_symbol
+             FROM vault_allocations a JOIN vaults v ON v.chain_id=a.chain_id AND v.vault_address=a.vault_address
+             LEFT JOIN markets m ON m.chain_id=a.chain_id AND m.market_id=a.market_id
+             WHERE v.deposits_usd >= ? AND a.amount_usd > 0 AND a.pct_of_vault IS NOT NULL""", (TREND_MIN_USD,))
+    if a.empty:
+        return Answer("Most concentrated vaults", "No V2 vault with $1M+ deposits has money in markets right now.")
+    a = a.assign(vault=a.name + " · " + a.chain, top_pct=a.pct_of_vault.clip(upper=100).round(2), curator_name=_curator(a),
+                 top_market=a.collateral_symbol.fillna("?") + " / " + a.loan_symbol.fillna("?"))
+    df = a.sort_values("amount_usd", ascending=False).drop_duplicates("vault")   # each vault's largest market
+    over_half = int((df.top_pct > 50).sum())
+    df = df.sort_values(["top_pct", "deposits_usd"], ascending=[False, False]).head(15)
+    t = df.iloc[0]
+    text = (f"**{over_half}** of {a.vault.nunique()} V2 vaults with $1M+ deposits put more than half their money in one market. "
+            f"{t.vault} has **{pct(t.top_pct, 0)}** of its {usd(t.deposits_usd)} in {t.top_market}.")
+    return Answer("Most concentrated vaults", text,
+                  show(df, {"vault": "Vault", "curator_name": "Curator", "top_market": "Largest market",
+                            "top_pct": "% in it", "deposits_usd": "Deposits"}),
+                  bars(df.vault, df.top_pct, "pct", "Share in largest market"),
+                  ["A vault with most of its money in one market is only as safe as that market. Share is of the vault's "
+                   "total assets, capped at 100%."])
+
+
 PRESETS = [
     # (label, function name, inputs)
     ("Best rate for a token", "best_rate", ["loan"]),
@@ -578,7 +1014,37 @@ PRESETS = [
     ("Best vault for a token", "best_vault", ["vault_asset"]),
     ("Biggest vaults and curators", "biggest_vaults", []),
     ("Where does a vault lend?", "vault_lends", ["vault"]),
+    # market presets
+    ("Market snapshot", "market_snapshot", ["market"]),
+    ("Rates rising or falling for a token", "rate_trend", ["loan"]),
+    ("Easiest exits for a token", "easiest_exits", ["loan"]),
+    ("Lending by collateral type", "by_collateral_type", ["loan"]),
+    ("Max borrow power for a collateral", "max_borrow_power", ["collateral"]),
+    ("Biggest markets on a chain", "chain_markets", ["chain"]),
+    ("Markets running hot", "running_hot", []),
+    ("Most expensive to borrow", "priciest_borrow", []),
+    ("Most-lent tokens", "top_loan_tokens", []),
+    ("Most-used collateral", "top_collateral", []),
+    ("Which vaults lend to a market?", "market_vaults", ["market"]),
+    # vault presets
+    ("Vault snapshot", "vault_snapshot", ["vault"]),
+    ("Vaults with losses", "vault_losses", []),
+    ("Pending curator changes", "pending_curator_changes", []),
+    ("Lowest-fee vaults for a token", "lowest_fee_vaults", ["vault_asset"]),
+    ("Vault rates rising or falling", "vault_rate_trend", ["vault_asset"]),
+    ("Curator rankings", "curator_rankings", []),
+    ("A curator's vaults", "curator_vaults", ["curator"]),
+    ("New vaults this month", "new_vaults", []),
+    ("Vaults by chain", "vaults_by_chain", []),
+    ("Vaults holding idle cash", "idle_vaults", []),
+    ("Hardest vaults to exit", "hardest_vault_exits", []),
+    ("Most concentrated vaults", "concentrated_vaults", []),
 ]
+# the sidebar's "Vaults" tab; every other preset is a market preset
+VAULT_PRESETS = {"best_vault", "biggest_vaults", "vault_lends", "vault_snapshot", "vault_losses", "pending_curator_changes",
+                 "lowest_fee_vaults", "vault_rate_trend", "curator_rankings", "curator_vaults", "new_vaults",
+                 "vaults_by_chain", "idle_vaults", "hardest_vault_exits", "concentrated_vaults"}
+PRESET_INPUTS = {name: needs for _, name, needs in PRESETS}
 
 
 def run_preset(name, **kw):
@@ -598,4 +1064,8 @@ def run_preset(name, **kw):
         return best_vault(kw["vault_asset"])
     if name == "vault_lends":
         return vault_lends(*kw["vault"])
-    return globals()[name]()
+    args = []                       # newer presets: inputs in order, market/vault tuples unpacked
+    for need in PRESET_INPUTS[name]:
+        v = kw.get(need)
+        args += list(v) if isinstance(v, tuple) else [v]
+    return globals()[name](*args)

@@ -248,7 +248,13 @@ def md_bold(t):
 
 
 def fmt_value(v, fmt):
-    return E.usd(v) if fmt == "usd" else (E.pct(v) if fmt == "pct" else ("–" if v is None else f"{v:,.2f}"))
+    if fmt == "usd":
+        return E.usd(v)
+    if fmt == "pct":
+        return E.pct(v)
+    if v is None:
+        return "–"
+    return f"{v:,.0f}" if float(v).is_integer() else f"{v:,.2f}"      # counts show as 3, not 3.00
 
 
 def draw_chart(c):
@@ -362,9 +368,12 @@ def vaults_dialog():
 # ---------------------------------------------------------------- sidebar
 with st.sidebar:
     st.markdown('<div class="side-h">PRESETS · <b>NO LIMIT</b></div>', unsafe_allow_html=True)
-    labels = [p[0] for p in E.PRESETS]
-    choice = st.selectbox("Preset", labels, label_visibility="collapsed")
-    label, name, needs = E.PRESETS[labels.index(choice)]
+    kind = st.segmented_control("Preset type", ["Markets", "Vaults"], default="Markets", required=True, key="preset_kind",
+                                label_visibility="collapsed", width="stretch") or "Markets"
+    group = [p for p in E.PRESETS if (p[1] in E.VAULT_PRESETS) == (kind == "Vaults")]
+    labels = [p[0] for p in group]
+    choice = st.selectbox("Preset", labels, key=f"preset_{kind}", label_visibility="collapsed")
+    label, name, needs = group[labels.index(choice)]
     opts = E.options()
     kw, shown = {}, []
     for need in needs:
@@ -378,7 +387,7 @@ with st.sidebar:
             kw["vault"] = opts["vault_keys"][pick]
             shown.append(opts["vaults"][pick])
         else:
-            names = {"loan": "Token", "collateral": "Collateral", "chain": "Chain", "vault_asset": "Token"}
+            names = {"loan": "Token", "collateral": "Collateral", "chain": "Chain", "vault_asset": "Token", "curator": "Curator"}
             kw[need] = st.selectbox(names[need], opts[need], key=f"opt_{name}_{need}")
             shown.append(str(kw[need]))
     with st.container(key="run_box"):
