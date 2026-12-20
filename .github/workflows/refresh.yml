@@ -1,0 +1,53 @@
+name: Refresh Morpho data
+
+on:
+  schedule:
+    - cron: "17 * * * *"      # every hour at :17 (top-of-hour runs get delayed more often)
+  workflow_dispatch:
+    inputs:
+      all:
+        description: "Refresh every market and vault field (first run)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: refresh          # never two refreshes at once (they would share one rate limit)
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests
+
+      - name: Get the previous data
+        run: |
+          git fetch --depth=1 origin +refs/heads/data:refs/remotes/origin/data && git checkout origin/data -- morpho.db history.db || echo "No data branch yet: first run"
+          git reset -q
+
+      - name: Refresh
+        run: python fetch.py ${{ (inputs.all || hashFiles('morpho.db') == '') && '--all' || '' }}
+
+      - name: Save to the data branch
+        run: |
+          OUT=$(mktemp -d)
+          cp morpho.db history.db "$OUT"/
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git checkout --orphan data-new
+          git rm -rfq --cached .
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp "$OUT"/* .
+          git add morpho.db history.db
+          git commit -qm "data $(date -u '+%Y-%m-%d %H:%M UTC')"
+          git push -f origin data-new:data   # one commit only, so the repo stays small

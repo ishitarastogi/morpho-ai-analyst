@@ -1,0 +1,13 @@
+[theme]
+base = "light"
+primaryColor = "#FF7A2F"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F7F7F8"
+textColor = "#0B0D10"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+
+[server]
+headless = true
+
+[client]
+toolbarMode = "minimal"
